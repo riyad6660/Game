@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>Elysian Shores</title>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { background:#0a0f1a; overflow:hidden; touch-action: manipulation; height:100vh; width:100vw; position:fixed; font-family:'Georgia', serif; }
+        canvas { display:block; position:absolute; top:0; left:0; }
+        #ui {
+            position:absolute; bottom:20px; left:50%; transform:translateX(-50%);
+            display:flex; gap:12px; z-index:20; pointer-events:none;
+        }
+        .ui-btn {
+            pointer-events:auto; width:56px; height:56px; border-radius:50%;
+            background:rgba(20,30,50,0.75); backdrop-filter:blur(10px);
+            border:1px solid rgba(255,255,255,0.15); color:#e6d5b8;
+            font-size:24px; display:flex; align-items:center; justify-content:center;
+            box-shadow:0 8px 20px rgba(0,0,0,0.4); transition:all 0.2s;
+        }
+        .ui-btn:active { transform:scale(0.93); background:rgba(40,55,80,0.8); }
+        .ui-btn.selected { border:2px solid #f7d794; box-shadow:0 0 18px #f7d79488; }
+    </style>
+</head>
+<body>
+    <canvas id="c"></canvas>
+    <div id="ui">
+        <button class="ui-btn selected" id="btnLand" title="Place land">🏝️</button>
+        <button class="ui-btn" id="btnTree" title="Plant cherry tree">🌸</button>
+        <button class="ui-btn" id="btnCottage" title="Build cottage">🏡</button>
+        <button class="ui-btn" id="btnLantern" title="Place lantern">🏮</button>
+        <button class="ui-btn" id="btnSave" title="Save world">💾</button>
+    </div>
+
+    <script>
+        (function(){
+            const canvas = document.getElementById('c');
+            const ctx = canvas.getContext('2d');
+
+            // ----- config -----
+            const TILE_W = 80, TILE_H = 40; // isometric tile size
+            const GRID_SIZE = 15; // 15x15 grid
+            let grid = []; // 2D: {type:0(water),1(land),2(sand)} plus objects: tree, cottage, lantern
+
+            // world state
+            let time = 0; // day/night cycle
+            let petals = []; // falling petals
+            const SEASONS = ['spring','summer','autumn','winter'];
+            let season = 'spring';
+            let selectedTool = 'land'; // land, tree, cottage, lantern
+
+            // camera
+            let camX = 0, camY = 0;
+
+            // audio context for ambient sound
+            let audioCtx = null;
+            function initAudio(){ if(!audioCtx){ audioCtx = new (window.AudioContext||window.webkitAudioContext)(); } }
+
+            // ---- initialize grid (mostly water, a small starting island) ----
+            function initGrid(){
+                grid = [];
+                for(let y=0; y<GRID_SIZE; y++){
+                    grid[y] = [];
+                    for(let x=0; x<GRID_SIZE; x++){
+                        grid[y][x] = { type:0, tree:false, cottage:false, lantern:false };
+                    }
+                }
+                // starting island (land in center)
+                for(let dy=-2; dy<=2; dy++){
+                    for(let dx=-2; dx<=2; dx++){
+                        let nx=7+dx, ny=7+dy;
+                        if(nx>=0&&nx<GRID_SIZE&&ny>=0&&ny<GRID_SIZE && Math.abs(dx)+Math.abs(dy)<=4){
+                            grid[ny][nx].type=1;
+                        }
+                    }
+                }
+                // add some initial trees
+                tryPlaceTree(6,5); tryPlaceTree(8,5); tryPlaceTree(7,6);
+            }
+
+            // ---- helpers ----
+            function isoToScreen(gx,gy){
+                let sx = (gx - gy) * (TILE_W/2) + canvas.width/2 + camX;
+                let sy = (gx + gy) * (TILE_H/2) + canvas.height/4 + camY;
+                return {x:sx, y:sy};
+            }
+            function screenToIso(sx,sy){
+                let rx = sx - canvas.width/2 - camX;
+                let ry = sy - canvas.height/4 - camY;
+                let gx = (rx/(TILE_W/2) + ry/(TILE_H/2))/2;
+                let gy = (ry/(TILE_H/2) - rx/(TILE_W/2))/2;
+                return {gx:Math.round(gx), gy:Math.round(gy)};
+            }
+
+            function isLand(x,y){ return grid[y]&&grid[y][x]&&grid[y][x].type>=1; }
+            function isWater(x,y){ return grid[y]&&grid[y][x]&&grid[y][x].type===0; }
+
+            function placeLand(x,y){
+                if(!isWater(x,y)) return false;
+                grid[y][x].type=1; // land
+                // make adjacent water become sand (natural transition)
+                for(let dy=-1;dy<=1;dy++){
+                    for(let dx=-1;dx<=1;dx++){
+                        let nx=x+dx, ny=y+dy;
+                        if(nx>=0&&nx<GRID_SIZE&&ny>=0&&ny<GRID_SIZE && grid[ny][nx].type===0)
+                            grid[ny][nx].type=2; // sand
+                    }
+                }
+                return true;
+            }
+
+            function tryPlaceTree(x,y){
+                if(!isLand(x,y) || grid[y][x].tree || grid[y][x].cottage) return false;
+                grid[y][x].tree=true;
+                return true;
+            }
+            function tryPlaceCottage(x,y){
+                if(!isLand(x,y) || grid[y][x].tree || grid[y][x].cottage) return false;
+                grid[y][x].cottage=true;
+                return true;
+            }
+            function tryPlaceLantern(x,y){
+                if(!isLand(x,y) || grid[y][x].lantern) return false;
+                grid[y][x].lantern=true;
+                return true;
+            }
+
+            // ---- particle system (cherry petals & snow) ----
+            function updatePetals(){
+                if(season==='spring'||season==='summer'){
+                    if(petals.length<80 && Math.random()<0.3) petals.push({
+                        x:Math.random()*canvas.width, y:-10,
+                        vx:0.2+Math.random()*0.5, vy:0.5+Math.random()*0.8,
+                        size:3+Math.random()*4, color:`hsl(${350+Math.random()*20},80%,80%)`
+                    });
+                }
+                if(season==='winter'){
+                    if(petals.length<60 && Math.random()<0.2) petals.push({
+                        x:Math.random()*canvas.width, y:-5,
+                        vx:0.1, vy:0.8+Math.random()*0.5,
+                        size:2+Math.random()*3, color:'white'
+                    });
+                }
+                for(let p of petals){
+                    p.x += p.vx;
+                    p.y += p.vy;
+                }
+                petals = petals.filter(p=>p.y<canvas.height+20);
+            }
+
+            // ---- day/night & sky ----
+            function getSkyGradient(){
+                let t = (Math.sin(time*0.002)*0.5+0.5); // 0 night -> 1 day
+                if(t>0.9) t=1; // full day plateau
+                let dayTop='#87CEEB', dayBot='#E0F0FF';
+                let nightTop='#0a1128', nightBot='#1c2541';
+                // interpolate colors
+                function lerpColor(a,b,amt){
+                    let ah=parseInt(a.replace('#',''),16), bh=parseInt(b.replace('#',''),16);
+                    let ar=(ah>>16)&0xff, ag=(ah>>8)&0xff, ab=ah&0xff;
+                    let br=(bh>>16)&0xff, bg=(bh>>8)&0xff, bb=bh&0xff;
+                    let rr=Math.round(ar+(br-ar)*amt), rg=Math.round(ag+(bg-ag)*amt), rb=Math.round(ab+(bb-ab)*amt);
+                    return `rgb(${rr},${rg},${rb})`;
+                }
+                let top=lerpColor(nightTop,dayTop,t), bot=lerpColor(nightBot,dayBot,t);
+                return {top,bot};
+            }
+
+            // ---- drawing ----
+            function draw(){
+                ctx.clearRect(0,0,canvas.width,canvas.height);
+                let sky= getSkyGradient();
+                let grad=ctx.createLinearGradient(0,0,0,canvas.height);
+                grad.addColorStop(0,sky.top);
+                grad.addColorStop(1,sky.bot);
+                ctx.fillStyle=grad;
+                ctx.fillRect(0,0,canvas.width,canvas.height);
+
+                // sun/moon
+                let t = (Math.sin(time*0.002)*0.5+0.5);
+                let celestialX = canvas.width*0.8;
+                let celestialY = canvas.height*(0.2 + (1-t)*0.5);
+                ctx.beginPath();
+                if(t>0.4){
+                    ctx.fillStyle='#FFD700';
+                    ctx.arc(celestialX, celestialY, 35, 0, Math.PI*2);
+                    ctx.fill();
+                    // glow
+                    ctx.shadowColor='#FFD700'; ctx.shadowBlur=30;
+                    ctx.fill(); ctx.shadowBlur=0;
+                }else{
+                    ctx.fillStyle='#E8E8E8';
+                    ctx.arc(celestialX, celestialY, 28, 0, Math.PI*2);
+                    ctx.fill();
+                }
+
+                // stars at night
+                if(t<0.4){
+                    for(let i=0;i<40;i++){
+                        let sx=(i*31+17)%canvas.width, sy=(i*17+5)%(canvas.height*0.6);
+                        ctx.fillStyle='white';
+                        ctx.fillRect(sx,sy,2,2);
+                    }
+                }
+
+                // draw tiles (isometric)
+                for(let y=0; y<GRID_SIZE; y++){
+                    for(let x=0; x<GRID_SIZE; x++){
+                        let pos=isoToScreen(x,y);
+                        let cell=grid[y][x];
+                        if(cell.type===0) continue; // water drawn as background ocean later
+                        // land tile
+                        let color= cell.type===1 ? '#7ec850' : '#e2c275'; // green land or sand
+                        ctx.fillStyle=color;
+                        ctx.beginPath();
+                        ctx.moveTo(pos.x, pos.y-TILE_H/2);
+                        ctx.lineTo(pos.x+TILE_W/2, pos.y);
+                        ctx.lineTo(pos.x, pos.y+TILE_H/2);
+                        ctx.lineTo(pos.x-TILE_W/2, pos.y);
+                        ctx.closePath();
+                        ctx.fill();
+                        // subtle grid lines
+                        ctx.strokeStyle='rgba(0,0,0,0.1)';
+                        ctx.stroke();
+
+                        // trees (cherry blossoms)
+                        if(cell.tree){
+                            drawTree(pos.x, pos.y-30);
+                        }
+                        // cottage
+                        if(cell.cottage){
+                            drawCottage(pos.x, pos.y-20);
+                        }
+                        // lantern
+                        if(cell.lantern){
+                            drawLantern(pos.x, pos.y-15, t);
+                        }
+                    }
+                }
+
+                // ocean background (draw below everything but after sky)
+                ctx.fillStyle='#2c6e91';
+                ctx.fillRect(0, canvas.height*0.55, canvas.width, canvas.height*0.45);
+                // waves
+                ctx.strokeStyle='#a4d8f0';
+                ctx.lineWidth=2;
+                for(let i=0;i<canvas.width;i+=40){
+                    let wy=canvas.height*0.55+Math.sin(i*0.02+time*0.05)*3;
+                    ctx.beginPath();
+                    ctx.moveTo(i,wy);
+                    ctx.lineTo(i+20,wy-4);
+                    ctx.stroke();
+                }
+
+                // draw petals/snow
+                for(let p of petals){
+                    ctx.fillStyle=p.color;
+                    ctx.beginPath();
+                    ctx.arc(p.x,p.y,p.size,0,Math.PI*2);
+                    ctx.fill();
+                }
+
+                // UI overlay
+            }
+
+            function drawTree(x,by){
+                // trunk
+                ctx.fillStyle='#6b4c3b';
+                ctx.fillRect(x-2, by-15, 4, 15);
+                // blossoms
+                let puffColor = season==='spring' ? '#ffb7c5' : '#a8d5a2';
+                for(let i=0;i<5;i++){
+                    ctx.fillStyle=puffColor;
+                    ctx.beginPath();
+                    ctx.arc(x-6+i*4, by-20-Math.random()*6, 7, 0, Math.PI*2);
+                    ctx.fill();
+                }
+            }
+
+            function drawCottage(x,by){
+                ctx.fillStyle='#d4a373';
+                ctx.fillRect(x-8, by-14, 16, 12);
+                ctx.fillStyle='#9c6644';
+                ctx.beginPath();
+                ctx.moveTo(x-10, by-14);
+                ctx.lineTo(x, by-24);
+                ctx.lineTo(x+10, by-14);
+                ctx.closePath();
+                ctx.fill();
+                // door
+                ctx.fillStyle='#5c3a21';
+                ctx.fillRect(x-3, by-6, 6, 8);
+            }
+
+            function drawLantern(x,by, dayT){
+                let glow = dayT<0.3 ? 1 : 0.3;
+                ctx.fillStyle='#c44545';
+                ctx.fillRect(x-3, by-10, 6, 12);
+                ctx.fillStyle=`rgba(255,200,100,${glow})`;
+                ctx.beginPath();
+                ctx.arc(x, by-12, 5, 0, Math.PI*2);
+                ctx.fill();
+                if(glow>0.5){
+                    ctx.shadowColor='#ffaa00'; ctx.shadowBlur=12;
+                    ctx.fill(); ctx.shadowBlur=0;
+                }
+            }
+
+            // ---- game loop ----
+            function update(){
+                time++;
+                updatePetals();
+                // change season slowly
+                let cycle = Math.floor(time/800)%4;
+                season = SEASONS[cycle];
+                draw();
+                requestAnimationFrame(update);
+            }
+
+            // ---- handle input ----
+            function handleClick(ev){
+                let rect=canvas.getBoundingClientRect();
+                let scaleX=canvas.width/rect.width, scaleY=canvas.height/rect.height;
+                let mx=(ev.clientX-rect.left)*scaleX, my=(ev.clientY-rect.top)*scaleY;
+                let {gx,gy}=screenToIso(mx,my);
+                if(gx<0||gx>=GRID_SIZE||gy<0||gy>=GRID_SIZE) return;
+                if(selectedTool==='land') placeLand(gx,gy);
+                else if(selectedTool==='tree') tryPlaceTree(gx,gy);
+                else if(selectedTool==='cottage') tryPlaceCottage(gx,gy);
+                else if(selectedTool==='lantern') tryPlaceLantern(gx,gy);
+                draw();
+            }
+
+            canvas.addEventListener('click', handleClick);
+            canvas.addEventListener('touchstart',(e)=>{ e.preventDefault(); initAudio(); handleClick(e.touches[0]); },{passive:false});
+
+            // tool selection
+            document.getElementById('btnLand').onclick=()=>{selectedTool='land'; updateToolUI(); initAudio();};
+            document.getElementById('btnTree').onclick=()=>{selectedTool='tree'; updateToolUI(); initAudio();};
+            document.getElementById('btnCottage').onclick=()=>{selectedTool='cottage'; updateToolUI(); initAudio();};
+            document.getElementById('btnLantern').onclick=()=>{selectedTool='lantern'; updateToolUI(); initAudio();};
+            function updateToolUI(){
+                ['Land','Tree','Cottage','Lantern'].forEach(t=>{
+                    let btn=document.getElementById('btn'+t);
+                    btn.classList.toggle('selected', selectedTool===t.toLowerCase());
+                });
+            }
+
+            // save/load
+            document.getElementById('btnSave').onclick=()=>{
+                let data={grid, season, time};
+                localStorage.setItem('elysianShores',JSON.stringify(data));
+                alert('World saved!');
+            };
+            function loadGame(){
+                let saved=localStorage.getItem('elysianShores');
+                if(saved){
+                    let data=JSON.parse(saved);
+                    grid=data.grid;
+                    season=data.season||'spring';
+                    time=data.time||0;
+                } else initGrid();
+            }
+
+            // resize
+            function resize(){
+                canvas.width=window.innerWidth;
+                canvas.height=window.innerHeight;
+                draw();
+            }
+            window.addEventListener('resize',resize);
+            window.addEventListener('orientationchange',resize);
+
+            // start
+            loadGame();
+            resize();
+            update();
+        })();
+    </script>
+</body>
+</html>
